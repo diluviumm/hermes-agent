@@ -35,6 +35,7 @@ class ReadResult:
     not_found: bool = False
     similar_files: list[str] = field(default_factory=list)
     _snapshot: Optional[tuple] = None
+    _tail_offset: Optional[int] = None  # set only for a completed native tail, never a fallback
     # sha256 of the exact on-disk bytes ``read_file_raw`` decoded (BOM included).
     _content_sha256: Optional[str] = None
     # read_file_raw refused the file for exceeding its size cap: it exists, but no content came back.
@@ -443,6 +444,31 @@ def _has_bom(text: Optional[str]) -> bool:
     return bool(text) and text.startswith(_UTF8_BOM)
 
 
+# UTF-16 files Windows tools write (PowerShell 5 ``>``, Notepad "Unicode", .reg). The mark
+# names the encoding for certain, so an edit writes the file back in it.
+_UTF16_BOMS = ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
+
+
+def _utf16_bom_encoding(head: bytes) -> Optional[str]:
+    """``utf-16-le``/``utf-16-be`` when ``head`` starts with that BOM, else None.
+    ``FF FE 00 00`` is a UTF-32-LE mark and is not UTF-16."""
+    if head[:4] == b"\xff\xfe\x00\x00":
+        return None
+    return next((enc for bom, enc in _UTF16_BOMS if head.startswith(bom)), None)
+
+
+def _decode_utf16_bom(data: bytes) -> Optional[tuple[str, str]]:
+    """``(text without the BOM, encoding)`` for a BOM-marked UTF-16 file that decodes
+    cleanly, else None (callers keep their UTF-8 behaviour)."""
+    enc = _utf16_bom_encoding(data)
+    if enc is None:
+        return None
+    try:
+        return data[2:].decode(enc), enc
+    except UnicodeDecodeError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Pagination clamps
 # ---------------------------------------------------------------------------
@@ -563,6 +589,59 @@ def directory_listing(path: str, *, structured: bool, max_chars: int | None = No
     if structured:
         result["entries"] = shown
     return result
+
+
+def skip_dense_prefix(chunk: bytes, remaining: int) -> int:
+    """Return the line count only when this entire chunk precedes the requested page."""
+    if remaining <= 0 or chunk.count(b"\n", 0, 4096) < 8:
+        return 0
+    count = chunk.count(b"\n")
+    return count if count < remaining else 0
+
+
+def page_chunks(fh, size: int, tail: int | None, sample: bytes):
+    """Yield (prefix, bytes); never cross the tail start or read past the captured tail size."""
+    # A short sample followed by an append is valid: compare only the bytes we observed.
+    prefix = tail_start_byte(fh, size, tail) if tail is not None else 0
+    fh.seek(0)
+    while tail is None or size > 0:
+        want = 1 << 20 if tail is None else min(1 << 20, prefix or size)
+        chunk = fh.read(want)
+        if not chunk:
+            if tail is not None:
+                raise EOFError("file truncated during tail read")
+            break
+        if tail is not None and sample:
+            if not chunk.startswith(sample[:len(chunk)]):
+                raise EOFError("file prefix replaced during tail read")
+            sample = sample[len(chunk):]
+        yield bool(prefix), chunk
+        size -= len(chunk)
+        if prefix:
+            prefix -= len(chunk)
+            if not prefix and not chunk.endswith(b"\n"):
+                raise EOFError("tail boundary moved during read")
+
+
+def tail_start_byte(fh, size: int, lines: int) -> int:
+    """Byte where the last ``lines`` lines of the first ``size`` bytes of ``fh`` begin, scanning backwards."""
+    pos, left = size, lines
+    while pos:
+        step = min(1 << 20, pos)
+        pos -= step
+        fh.seek(pos)
+        block = fh.read(step)
+        end = len(block)
+        if pos + step == size and block.endswith(b"\n"):
+            end -= 1  # terminates the last line, does not precede it
+        found = block.count(b"\n", 0, end)
+        if found < left:
+            left -= found
+            continue
+        for _ in range(left):
+            end = block.rfind(b"\n", 0, end)
+        return pos + end + 1
+    return 0
 
 
 def tail_offset(file_ops, path: str, lines: int | None, offset: int) -> int:
