@@ -859,6 +859,8 @@ class ShellFileOperations(FileOperations):
             'rt="$(readlink -f "$t" 2>/dev/null || realpath "$t" 2>/dev/null || true)"; '
             '[ -n "$rt" ] && { t="$rt"; d="$(dirname "$t")"; }; '
             "fi; "
+            # `mv tmp dir` would move the temp INTO the directory and exit 0: a success-shaped no-write.
+            f'[ -d "$t" ] && {{ printf "%s" "$t {_native_io.DIRECTORY_TARGET_ERROR}"; exit 1; }}; '
             'mkdir -p "$d"; '
             'tmp="$(mktemp -p "$d" ' + tmpl + ' 2>/dev/null '
             '|| mktemp "$d/.hermes-tmp.$$.XXXXXX" 2>/dev/null '
@@ -897,7 +899,7 @@ class ShellFileOperations(FileOperations):
     @staticmethod
     def _not_regular_error(path: str) -> ReadResult:
         """Error for a path that exists but would block if read."""
-        return ReadResult(error=(
+        return ReadResult(_not_regular=True, error=(
             f"Cannot read '{path}': not a regular file (directory, dangling symlink, "
             "FIFO, socket, or device). Reading it could block indefinitely."))
 
