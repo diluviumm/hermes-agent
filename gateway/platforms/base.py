@@ -22,7 +22,7 @@ from contextvars import ContextVar, copy_context
 from hermes_dir_acl import make_user_dir, unusable_dir_remedy
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
-from gateway.platforms.base_media_flags import delete_spans, media_link_spans, pad_inline_flags
+from gateway.platforms.base_media_flags import delete_spans, listed_media_tags, media_link_spans, pad_inline_flags
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
 from gateway.run_plugin_rewire import snapshot_platform_factories, wire_platform_handlers
 from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
@@ -449,6 +449,7 @@ from terminal_backends.environment import get_sandbox_dir
 from gateway.session import SessionSource, build_session_key
 from gateway.session_dm_threads import dm_thread_batch_suffix, dm_thread_key_source, session_db_for_source
 from gateway.session_transcript import TranscriptReadError
+from gateway.telegram_identity import conversation_key
 from hermes_constants import CONNECTOR_DOWNLOADS_SUBDIR, get_default_hermes_root, get_hermes_dir, get_hermes_home, get_real_home
 from agent.provider_media import GENERATED_SUBDIR, MEDIA_CACHE_MAX_AGE_HOURS
 
@@ -1322,7 +1323,7 @@ def media_tags(text: str) -> list[tuple[tuple[int, int], str]]:
     tags = [(m.span(), _normalize_media_tag_path(m.group("path"))) for m in _media_tag_matches(masked)]
     # Never expanduser a NUL path: it raises, and the caller must still see it to drop its tag.
     tags = [(span, path if "\x00" in path else os.path.expanduser(path)) for span, path in tags]
-    return tags + [((match.start(), end), path) for match, path, end in _extensionless_media_matches(masked)]
+    return listed_media_tags(text, tags + [((m.start(), end), path) for m, path, end in _extensionless_media_matches(masked)])
 
 
 _FENCED_CODE_RE = re.compile(r'```[^\n]*\n.*?```', re.DOTALL)
@@ -2312,9 +2313,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def _source_session_key(self, source: SessionSource) -> str:
         self._canonicalize(source)  # identity FIRST; no key derivation before it
         extra, store = self.config.extra, getattr(self, "_session_store", None)
-        return build_session_key(
-            dm_thread_key_source(source, extra, lambda: session_db_for_source(store, source)), group_sessions_per_user=extra.get("group_sessions_per_user", True),
-            thread_sessions_per_user=extra.get("thread_sessions_per_user", False), profile=self._session_key_profile(source))
+        return conversation_key(dm_thread_key_source(source, extra, lambda: session_db_for_source(store, source)), getattr(store, "_entries", ()), lambda src: build_session_key(
+            src, extra.get("group_sessions_per_user", True), extra.get("thread_sessions_per_user", False), self._session_key_profile(source)))
 
     def _text_batch_key(self, event: MessageEvent) -> str:
         """Session- and sender-scoped key for text batching (an override keeps the sender in it)."""

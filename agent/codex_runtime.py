@@ -23,7 +23,8 @@ from agent.reasoning_summaries import redact_reasoning_fields
 from agent.redact import redact_sensitive_text
 from agent.redact_phone_policy import redact_assistant_reply
 from agent.review_signals import restart_skill_review_count, reviews_due
-from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
+from agent.stream_ending import INCOMPLETE_KINDS, StreamEndKind, responses_stream_ending
+from agent.stream_single_writer import carry_shown_text, claim_stream_writer, stream_writer_is_current
 from agent.turn_failure_copy import CODEX_RECONNECTING_NOTICE
 from agent.usage_pricing import first_counted_usage
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
@@ -1597,7 +1598,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
 
     def _codex_stream_created(_raw_stream: Any) -> None:
         # Claim the delta sink for THIS attempt; a newer attempt supersedes this token.
-        writer_token["value"] = claim_stream_writer(agent)
+        writer_token["value"] = claim_stream_writer(agent, ended=not _request_is_current())
         writer_token["raw_stream"] = _raw_stream
         logger.debug("Codex stream opened (attempt=%s/%s, model=%s)",
             attempt + 1, max_stream_retries + 1, model)
@@ -1736,6 +1737,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 if agent._codex_streamed_text_parts and _request_is_current() and _writer_is_current():
                     # The retry streams the reply again: mark that and forget the first copy, as chat completions does.
                     agent._codex_streamed_text_parts.clear()
+                    carry_shown_text(agent)
                     notice = f"{CODEX_RECONNECTING_NOTICE}\n\n" if agent._warning_presentation_enabled() else ""
                     agent._fire_stream_delta(f"\n\n{notice}")
                     agent._reset_stream_delivery_tracking()
@@ -1765,11 +1767,13 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 _drain_for_finalizer(event_stream)
             if (held := citations.flush()) and _request_is_current() and _writer_is_current():
                 agent._fire_stream_delta(held)
-            if final.status in {"incomplete", "failed"}:
+            ending = responses_stream_ending(
+                final, streamed_chars=sum(len(p) for p in agent._codex_streamed_text_parts))
+            if ending.kind in INCOMPLETE_KINDS or ending.kind is StreamEndKind.FAILED:
                 logger.warning("Codex Responses stream terminal status=%s "
                                "(incomplete_details=%s, error=%s, streamed_chars=%d). %s",
-                               final.status, final.incomplete_details, final.error,
-                               sum(len(p) for p in agent._codex_streamed_text_parts), agent._client_log_context())
+                               ending.status, final.incomplete_details, final.error,
+                               ending.streamed_chars, agent._client_log_context())
             return final
         finally:
             # relay_llm.stream is ManagedLlmStream, whose close() always owns the provider stream; only
